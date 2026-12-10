@@ -358,7 +358,7 @@ html{-webkit-text-size-adjust:100%}
     </div>
     <span style="flex:1"></span>
     <button id="btnArq">Escolher arquivo</button>
-    <button class="sec" id="btnLista" title="Planilha com a lista de obras / SS que o coletor vai pesquisar no termômetro">📋 Lista a pesquisar</button>
+    <button class="sec" id="btnLista" title="Planilha com as obras / SS a analisar: só elas entram na análise e na pesquisa do termômetro; as demais obras da medição ficam de fora">📋 Lista a pesquisar</button>
     <input type="file" id="arqLista" accept=".xls,.xlsx,.xlsm,.csv" hidden>
     <button class="sec" id="btnOrig" hidden>Voltar à planilha original</button>
     <button id="btnTermo">🌡️ Analisar termômetro</button>
@@ -721,6 +721,17 @@ function listaDoModo(modo){
   }else{
     (LISTA.obras||[]).forEach(o=>{ if(!temSS(o)) s.add(o) });
   }
+  /* com lista, a aba sem nenhuma obra dela fica vazia — não volta a usar
+     as obras da medição que não estão na lista */
+  return s;
+}
+/* com a lista carregada, ela é a base da análise: só as obras dela entram
+   em todas as abas, cards e exportações — as demais obras da medição ficam
+   de fora (sem apagar nada: tirando a lista, volta tudo) */
+function obrasDaListaBase(){
+  if(!LISTA) return null;
+  const s=new Set(LISTA.obras||[]);
+  (LISTA.ss||[]).forEach(x=>{ const o=obraDaSS(x); if(o) s.add(o) });
   return s.size? s : null;
 }
 function noEscopoDoModo(o,modo){
@@ -738,7 +749,7 @@ const EQ=()=>MODO==="ss"?EQUIPES_SS:EQUIPES;
 const brl=v=>v.toLocaleString("pt-BR",{style:"currency",currency:"BRL"});
 const nnum=v=>v.toLocaleString("pt-BR",{maximumFractionDigits:2});
 
-function uniq(k){return [...new Set(D.map(r=>r[k]).filter(x=>x!==""))].sort()}
+function uniq(k){const LB=obrasDaListaBase(); return [...new Set(D.filter(r=>!LB||LB.has(r.num_obra)).map(r=>r[k]).filter(x=>x!==""))].sort()}
 const sel=(id,vals,fmt=v=>v)=>{const s=document.getElementById(id);vals.forEach(v=>s.insertAdjacentHTML("beforeend",`<option value="${v}">${fmt(v)}</option>`))};
 function montarFiltros(){
   [["fmun","Todos os municípios","descricao_municipio"],["fsit","Todas as situações","cc_situacao_medicao"],
@@ -752,7 +763,9 @@ let vista="obras", limite=200, sortKey=null, sortDir=1;
 function filtrar(){
   const q=document.getElementById("q").value.trim().toLowerCase();
   const mun=document.getElementById("fmun").value, sit=document.getElementById("fsit").value, mo=document.getElementById("fmo").value, con=document.getElementById("fcon").value;
+  const LB=obrasDaListaBase();
   return D.filter(r=>
+    (!LB||LB.has(r.num_obra))&&
     (!mun||r.descricao_municipio===mun)&&(!sit||r.cc_situacao_medicao===sit)&&(!mo||r.cod_mobra===mo)&&(!con||contratoDe(r.cod_mobra)===con)&&
     (!q||(r.num_obra+" "+r.descricao_municipio+" "+r.cod_mobra+" "+r.cd_mao_de_obra_descricao).toLowerCase().includes(q))
   );
@@ -1676,7 +1689,7 @@ function processarPlanilha(aoa,nomeArq,extra){
     if(!g.mun)  g.mun =txt(v(row,"descricao_municipio"));
   }
   if(!novos.length) throw new Error("Nenhuma linha com num_obra foi encontrada.");
-  D=novos; META=meta; UNIT=null; invalidarConfronto();
+  D=novos; META=meta; UNIT=null; invalidarConfronto(); listaResumo();
   FONTE={aoa:aoa, datas:extra.datas||[], aba:extra.aba||"Planilha1", nome:nomeArq, original:!!extra.original};
   montarFiltros();
   ["q","fmun","fsit","fmo","fcon"].forEach(id=>document.getElementById(id).value="");
@@ -2719,13 +2732,23 @@ function listaResumo(){
   if(porSS.length) partes.push(`<b>${nnum(porSS.length)}</b> pesquisada(s) pela <b>SS</b>`);
   if(porNum.length) partes.push(`<b>${nnum(porNum.length)}</b> pelo próprio número`);
   if(soltas.length) partes.push(`<b>${nnum(soltas.length)}</b> SS sem obra na tabela obra × SS`);
+  /* quantas obras da lista a medição carregada tem — as que faltam ainda
+     entram no confronto pelo termômetro, só sem valor pago */
+  let naMedicao="";
+  const LB=obrasDaListaBase();
+  if(LB&&D.length){
+    const obrasD=new Set(D.map(r=>r.num_obra));
+    const tem=[...LB].filter(o=>obrasD.has(o)).length;
+    naMedicao=`<b>${nnum(tem)}</b> de ${nnum(LB.size)} estão na medição carregada${tem<LB.size?` (as outras ${nnum(LB.size-tem)} não têm pagamento nela)`:""}. `;
+  }
   el.innerHTML=`📋 Lista <b>${esc(LISTA.nome||"carregada")}</b>: `+
     `<b>${nnum(total)}</b> obra(s) reconhecida(s) — ${partes.join(" · ")}`+
-    (ex?` · ex.: ${esc(ex)}`:"")+`. A medição entra só como o que foi <b>pago</b>. `+
+    (ex?` · ex.: ${esc(ex)}`:"")+`. `+naMedicao+
+    `Só as obras da lista entram na análise — as demais obras da medição ficam de fora. `+
     `<a href="#" id="listaLimpar" style="color:var(--accent)">voltar a usar a medição</a>`;
   const a=document.getElementById("listaLimpar");
   if(a) a.onclick=ev=>{ ev.preventDefault(); LISTA=null; salvarLista();
-    invalidarConfronto(); invalidarCatalogo(); listaResumo(); render() };
+    invalidarConfronto(); invalidarCatalogo(); UNIT=null; listaResumo(); if(D.length) montarFiltros(); render() };
 }
 function lerLista(file){
   if(!file) return;
@@ -2763,7 +2786,7 @@ function lerLista(file){
       if(!obras.size&&!ss.size) throw new Error("N\u00e3o reconheci n\u00fameros de obra nem de SS nessa planilha.");
       LISTA={nome:file.name,quando:Date.now(),obras:[...obras].sort(),ss:[...ss].sort()};
       salvarLista(); invalidarConfronto(); invalidarCatalogo(); UNIT=null;
-      listaResumo(); render();
+      listaResumo(); if(D.length) montarFiltros(); render();
     }catch(err){ el.innerHTML='<span style="color:var(--bad)">\u274c '+esc(err.message)+"</span>" }
   };
   fr.onerror=()=>{el.innerHTML='<span style="color:var(--bad)">\u274c N\u00e3o foi poss\u00edvel ler o arquivo.</span>'};
