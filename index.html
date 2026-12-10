@@ -343,7 +343,7 @@ html{-webkit-text-size-adjust:100%}
 <header>
   <div>
     <h1>Análise detalhada de obras pagas</h1>
-    <div class="sub">Carregue uma planilha de medição (.xls/.xlsx) para começar</div>
+    <div class="sub">Carregue uma planilha de medição (.xls/.xlsx) ou o PDF da medição paga para começar</div>
   </div>
   <span style="flex:1"></span>
   <button class="sec" id="tema" title="Alternar fundo claro/escuro">🌙 Escuro</button>
@@ -352,7 +352,7 @@ html{-webkit-text-size-adjust:100%}
   <div id="drop">
     <div>
       <b>📄 Adicionar nova planilha de medição</b>
-      <div class="muted" style="font-size:12px">Arraste o arquivo .xls / .xlsx aqui ou clique para escolher — os dados da tela são substituídos pelos da planilha.</div>
+      <div class="muted" style="font-size:12px">Arraste o arquivo .xls / .xlsx ou o PDF da medição (relatório “Medição de Mão-de-Obra”) aqui ou clique para escolher — os dados da tela são substituídos pelos do arquivo.</div>
       <div class="muted" id="fonte" style="font-size:12px;margin-top:4px"></div>
       <div class="muted" id="listaInfo" style="font-size:12px;margin-top:4px"></div>
     </div>
@@ -367,7 +367,7 @@ html{-webkit-text-size-adjust:100%}
     <button class="sec" id="btnCodigoAtual" title="Salvar e gerar o código de recuperação desta análise">🔑 Código desta análise</button>
     <button class="sec" id="btnAnalises">📂 Minhas análises</button>
     <button class="sec perigo" id="btnLimpar">🗑️ Apagar dados</button>
-    <input type="file" id="arq" accept=".xls,.xlsx,.xlsm,.csv" hidden>
+    <input type="file" id="arq" accept=".xls,.xlsx,.xlsm,.csv,.pdf" hidden>
   </div>
 
   <div class="cards" id="cards"></div>
@@ -1688,24 +1688,121 @@ function processarPlanilha(aoa,nomeArq,extra){
          document.getElementById("btnOrig").hidden=false; }
 }
 
+/* ---------- PDF da medição paga (relatório "Medição de Mão-de-Obra", SIAGO184) ----------
+   o pdf.js fica no próprio site (pasta pdfjs/) e só é carregado quando alguém
+   abre um PDF. O texto de cada página vira linhas; cada bloco de obra vira as
+   mesmas colunas da planilha de medição, e o resto do app segue igual. */
+const ehPdf=(file,bytes)=>/\.pdf$/i.test(file.name||"")||(bytes[0]===0x25&&bytes[1]===0x50&&bytes[2]===0x44&&bytes[3]===0x46);
+let PDFJS_PROMESSA=null;
+function carregarPdfJs(){
+  if(window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if(PDFJS_PROMESSA) return PDFJS_PROMESSA;
+  PDFJS_PROMESSA=new Promise((ok,falha)=>{
+    const sc=document.createElement("script");
+    sc.src="pdfjs/pdf.min.js";
+    sc.onload=()=>{ window.pdfjsLib.GlobalWorkerOptions.workerSrc="pdfjs/pdf.worker.min.js"; ok(window.pdfjsLib) };
+    sc.onerror=()=>{ PDFJS_PROMESSA=null; falha(new Error("Não foi possível carregar o leitor de PDF.")) };
+    document.head.appendChild(sc);
+  });
+  return PDFJS_PROMESSA;
+}
+async function lerMedicaoPdf(bytes){
+  const pdfjs=await carregarPdfJs();
+  const doc=await pdfjs.getDocument({data:bytes}).promise;
+  const linhas=[];
+  for(let p=1;p<=doc.numPages;p++){
+    fonteEl.textContent=`Lendo o PDF… página ${p} de ${doc.numPages}`;
+    const tc=await (await doc.getPage(p)).getTextContent();
+    const grupos=[];
+    for(const it of tc.items){
+      if(!it.str||!it.str.trim()) continue;
+      const y=it.transform[5], x=it.transform[4];
+      let g=grupos.find(g=>Math.abs(g.y-y)<=2); if(!g){ g={y,itens:[]}; grupos.push(g) }
+      g.itens.push({x,s:it.str});
+    }
+    grupos.sort((a,b)=>b.y-a.y).forEach(g=>linhas.push(g.itens.sort((a,b)=>a.x-b.x)));
+  }
+  const r=medicaoPdfParaAoa(linhas);
+  if(r.aoa.length<2) throw new Error("Não encontrei serviços nesse PDF — ele precisa ser o relatório “Medição de Mão-de-Obra” (com Obra, Instalação/Retirada e Mão de Obra).");
+  return r;
+}
+function medicaoPdfParaAoa(linhas){
+  const CAB=["num_obra","mv_obra_descricao","descricao_municipio","dth_medicao","num_contrato","tip_operacao","cod_mobra","cd_mao_de_obra_descricao","qtd_mo_realizada","vlr_total_real","cc_situacao_medicao"];
+  const aoa=[CAB], conferir=[], blocos={};
+  const ehNum=s=>/^-?[\d.]+,\d{2}$/.test(s);
+  const num=s=>Math.round(parseFloat(s.replace(/\./g,"").replace(",","."))*100)/100;
+  const depois=(l,rot)=>{const i=l.findIndex(t=>t.s.trim()===rot); return i<0?null:l.slice(i+1)};
+  let ob=null, op="", fechado=true, bloco=0;
+  for(const l of linhas){
+    const tx=l.map(t=>t.s.trim());
+    if(tx[0]==="Obra:"){
+      const cod=(tx[1]||"").replace(/\D/g,"");
+      const barra=tx.indexOf("/"), dtm=tx.indexOf("Dt. Medição:");
+      const desc=barra>=0? tx.slice(barra+1, dtm>barra?dtm:undefined).join(" ").trim() : "";
+      /* cabeçalho repetido no topo da página é continuação do mesmo bloco;
+         depois de "Valor Total a Pagar" é outra medição, mesmo que da mesma obra */
+      if(fechado||!ob||ob.num!==cod){
+        bloco++; op=""; fechado=false;
+        ob={num:cod,desc,mun:"",data:dtm>=0?(tx[dtm+1]||""):"",sit:"",contrato:"",bloco,lidos:{}};
+        blocos[bloco]=ob;
+      }
+      continue;
+    }
+    if(!ob) continue;
+    const mun=depois(l,"Município:");
+    if(mun){ const m=mun.map(t=>t.s.trim()).filter(s=>s&&!/^\d+$/.test(s)&&!/:$/.test(s))[0]; if(m) ob.mun=m }
+    const ctr=depois(l,"Contrato:"); if(ctr&&ctr[0]&&!/:$/.test(ctr[0].s.trim())) ob.contrato=ctr[0].s.trim();
+    const sit=depois(l,"Situação Pagamento:"); if(sit&&sit[0]&&!/:$/.test(sit[0].s.trim())) ob.sit=sit[0].s.trim();
+    if(tx.length===1&&(tx[0]==="Instalação"||tx[0]==="Retirada")){ op=tx[0]==="Instalação"?"I":"R"; continue }
+    if(/^Valor Total de Mão de Obra (ODI|ODD):$/.test(tx[0])){
+      conferir.push({bloco:ob.bloco,obra:ob.num,op:tx[0].includes("ODI")?"I":"R",total:num(tx[1]||"0")}); continue }
+    if(tx.includes("Valor Total a Pagar:")){ fechado=true; continue }
+    /* linha de serviço: código no começo, descrição, depois as colunas
+       numéricas (Qtd. MO, Qtd. US, Vlr. Unit. US, Vlr. Unit. R$, Vlr. Total R$) */
+    if(op && /^\d{3,6}$/.test(tx[0]) && l[0].x<60){
+      const nums=l.filter(t=>t.x>=255&&ehNum(t.s.trim())).map(t=>t.s.trim());
+      if(nums.length<5) continue;
+      const desc=l.filter(t=>t.x>l[0].x&&t.x<255).map(t=>t.s.trim()).join(" ").trim();
+      const total=num(nums[4]);
+      aoa.push([ob.num,ob.desc,ob.mun,ob.data,ob.contrato,op,tx[0],desc,num(nums[0]),total,ob.sit]);
+      ob.lidos[op]=Math.round(((ob.lidos[op]||0)+total)*100)/100;
+    }
+  }
+  for(const c of conferir) c.lido=(blocos[c.bloco].lidos[c.op])||0;
+  return {aoa,conferir};
+}
+
 function lerArquivo(file){
   if(!file) return;
   fonteEl.textContent="Lendo "+file.name+"…";
   const fr=new FileReader();
-  fr.onload=e=>{
+  fr.onload=async e=>{
     try{
-      const wb=XLSX.read(new Uint8Array(e.target.result),{type:"array",cellDates:false});
-      const nomeAba=wb.SheetNames[0], ws=wb.Sheets[nomeAba];
-      const aoa=XLSX.utils.sheet_to_json(ws,{header:1,raw:true,defval:""});
-      const ref=XLSX.utils.decode_range(ws["!ref"]||"A1"), datas=[];
-      for(let c=ref.s.c;c<=ref.e.c;c++){
-        for(let l=ref.s.r+1;l<=Math.min(ref.e.r,ref.s.r+300);l++){
-          const cel=ws[XLSX.utils.encode_cell({r:l,c:c})];
-          if(cel&&cel.t==="n"&&cel.z&&/[ymdhs]/.test(String(cel.z))){datas.push(c);break}
+      const bytes=new Uint8Array(e.target.result);
+      let aoa, extra, aviso="";
+      if(ehPdf(file,bytes)){
+        const r=await lerMedicaoPdf(bytes);
+        aoa=r.aoa; extra={datas:[],aba:"PDF"};
+        const ruins=r.conferir.filter(c=>Math.abs(c.lido-c.total)>=0.02);
+        aviso = ruins.length
+          ? ` · <span style="color:var(--bad)">⚠️ ${ruins.length} total(is) do PDF não bateram com os itens lidos (ex.: obra ${esc(ruins[0].obra)}) — confira essas obras</span>`
+          : ` · 📄 lido do PDF: ${nnum(new Set(aoa.slice(1).map(l=>l[0])).size)} obras, todos os ${nnum(r.conferir.length)} totais conferidos com o PDF`;
+      }else{
+        const wb=XLSX.read(bytes,{type:"array",cellDates:false});
+        const nomeAba=wb.SheetNames[0], ws=wb.Sheets[nomeAba];
+        aoa=XLSX.utils.sheet_to_json(ws,{header:1,raw:true,defval:""});
+        const ref=XLSX.utils.decode_range(ws["!ref"]||"A1"), datas=[];
+        for(let c=ref.s.c;c<=ref.e.c;c++){
+          for(let l=ref.s.r+1;l<=Math.min(ref.e.r,ref.s.r+300);l++){
+            const cel=ws[XLSX.utils.encode_cell({r:l,c:c})];
+            if(cel&&cel.t==="n"&&cel.z&&/[ymdhs]/.test(String(cel.z))){datas.push(c);break}
+          }
         }
+        extra={datas:datas,aba:nomeAba};
       }
       const analiseAbertaAntes=ANALISE_ATUAL;
-      processarPlanilha(aoa,file.name,{datas:datas,aba:nomeAba});
+      processarPlanilha(aoa,file.name,extra);
+      if(aviso) fonteEl.innerHTML+=aviso;
       /* com uma análise aberta, tudo o que vier depois seria gravado por cima dela — pergunta antes */
       let comecarNova=!analiseAbertaAntes;
       if(analiseAbertaAntes){
